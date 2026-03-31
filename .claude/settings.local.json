@@ -13,7 +13,25 @@
       "Read(//Users/vipinnandal/.lmstudio/.internal/utils/**)",
       "Bash(/usr/bin/python3 -m pip install -r backend/requirements.txt)",
       "Bash(npm --version)",
-      "Bash(npm install:*)"
+      "Bash(npm install:*)",
+      "Bash(curl -s http://localhost:8000/api/config)",
+      "Bash(curl -s http://localhost:8000/api/import/jobs)",
+      "Bash(python3 -c \"import sys,json; d=json.load\\(sys.stdin\\); j=d[''''jobs''''][0]; print\\(f''''Job {j[\"\"id\"\"]} [{j[\"\"status\"\"]}] {j[\"\"processed\"\"]}/{j[\"\"total\"\"]} errors:{j[\"\"errors\"\"]}''''\\)\")",
+      "Bash(curl -s http://localhost:8000/api/prompts?limit=5)",
+      "Bash(python3 -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(f''''Total: {d[\"\"total\"\"]}''''\\); [print\\(f''''  - [{p[\"\"ai_model\"\"]}] {p[\"\"prompt_text\"\"][:80]}''''\\) for p in d[''''prompts'''']]\")",
+      "Bash(curl -s -X POST http://localhost:8000/api/import/text-extract -H \"Content-Type: application/json\" -d \"{\"\"text\"\": \"\"just made this with midjourney: a cinematic shot of a futuristic city at dusk, neon lights reflecting on wet cobblestones, ultra detailed 8k, volumetric fog --ar 16:9 --v 6. also tried flux: hyperrealistic portrait of an elderly astronaut, wrinkled skin, NASA suit, golden hour lighting.\"\", \"\"source\"\": \"\"manual\"\"}\")",
+      "Bash(curl -s -X POST \"http://localhost:8000/api/prompts\" -H \"Content-Type: application/json\" -d \"{\"\"prompt_text\"\": \"\"a majestic dragon perched on a mountain peak at sunrise, cinematic lighting, hyperrealistic scales, 8k\"\", \"\"source\"\": \"\"manual\"\", \"\"ai_model\"\": \"\"midjourney\"\", \"\"output_type\"\": \"\"image\"\"}\")",
+      "Bash(python3 -c \"import sys,json; d=json.load\\(sys.stdin\\); j=d[''''jobs''''][0]; print\\(f''''Reddit Job [{j[\"\"status\"\"]}] {j[\"\"processed\"\"]}/{j[\"\"total\"\"]} errors:{j[\"\"errors\"\"]}''''\\)\")",
+      "Bash(curl -s \"http://localhost:8000/api/prompts?limit=3\")",
+      "Bash(python3 -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(f''''Total: {d[\"\"total\"\"]}''''\\); [print\\(f''''  [{p[\"\"source\"\"]}] {p[\"\"ai_model\"\"]} — {p[\"\"prompt_text\"\"][:60]}''''\\) for p in d[''''prompts'''']]\")",
+      "Bash(curl -s \"https://www.reddit.com/r/nanobanana/new.json?limit=100\" -H \"User-Agent: PromptVault/1.0\")",
+      "Bash(curl -s \"http://localhost:8000/api/prompts?limit=1\")",
+      "Bash(python3 -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(f''''Prompts before import: {d[\"\"total\"\"]}''''\\)\")",
+      "Bash(python3 -c \"import sys,json; d=json.load\\(sys.stdin\\); print\\(f''''Prompts before nanobanana import: {d[\"\"total\"\"]}''''\\)\")",
+      "Bash(ls -la \"/Users/vipinnandal/Desktop/Claude Code/AI Prompt Dashboard/\"*.db \"/Users/vipinnandal/Desktop/Claude Code/AI Prompt Dashboard/backend/\"*.db)",
+      "Bash(python3 -c \"import sys,json; print\\(json.dumps\\(json.load\\(sys.stdin\\), indent=2\\)\\)\")",
+      "Bash(curl -s \"http://localhost:8000/api/prompts?source=reddit&limit=100\")",
+      "Bash(python3 -c \":*)"
     ]
   }
 }

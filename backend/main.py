@@ -4,6 +4,9 @@ from pydantic import BaseModel
 from typing import Optional, List
 import sqlite3, json, httpx, base64, os, re, asyncio
 from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
 app = FastAPI(title="PromptVault API")
 
@@ -14,7 +17,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-DB_PATH = "promptvault.db"
+DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "promptvault.db")
 
 # ── ENV CONFIG ────────────────────────────────────────────────────────────────
 GEMINI_API_KEY      = os.environ.get("GEMINI_API_KEY", "")
@@ -93,6 +96,7 @@ class PromptUpdate(BaseModel):
 
 class RedditImportRequest(BaseModel):
     url: str
+    limit: Optional[int] = None
 
 class TextExtractRequest(BaseModel):
     text: str
@@ -502,13 +506,15 @@ async def import_reddit(req: RedditImportRequest, background_tasks: BackgroundTa
     )
     job_id = cur.lastrowid
     conn.commit(); conn.close()
-    background_tasks.add_task(_run_reddit_import, job_id, req.url)
+    background_tasks.add_task(_run_reddit_import, job_id, req.url, req.limit)
     return {"job_id": job_id, "status": "running"}
 
-async def _run_reddit_import(job_id: int, url: str):
+async def _run_reddit_import(job_id: int, url: str, limit: int = None):
     conn = get_db()
     try:
         chunks = await scrape_reddit(url)
+        if limit:
+            chunks = chunks[:limit]
         conn.execute("UPDATE import_jobs SET total=? WHERE id=?", (len(chunks), job_id))
         conn.commit()
         saved_total = 0
