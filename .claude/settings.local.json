@@ -1,0 +1,19 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__Claude_Preview__preview_start",
+      "Read(//usr/local/bin/**)",
+      "Read(//Users/vipinnandal/.nvm/versions/**)",
+      "Bash(command -v npm)",
+      "Read(//opt/homebrew/bin/**)",
+      "Read(//opt/**)",
+      "Bash(echo $PATH)",
+      "Read(//Users/vipinnandal/.lmstudio/bin/**)",
+      "Bash(/Users/vipinnandal/.lmstudio/bin/node --version)",
+      "Read(//Users/vipinnandal/.lmstudio/.internal/utils/**)",
+      "Bash(/usr/bin/python3 -m pip install -r backend/requirements.txt)",
+      "Bash(npm --version)",
+      "Bash(npm install:*)"
+    ]
+  }
+}
