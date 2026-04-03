@@ -2,11 +2,13 @@ from fastapi import FastAPI, UploadFile, File, HTTPException, BackgroundTasks, F
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional, List
-import sqlite3, json, httpx, base64, os, re, asyncio
+import sqlite3, json, httpx, base64, os, re, asyncio, tempfile, glob as _glob, shutil
 from datetime import datetime
 from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
+
+cancelled_jobs: set = set()
 
 app = FastAPI(title="PromptVault API")
 
@@ -27,9 +29,10 @@ OLLAMA_MODEL        = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
 OLLAMA_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "llava")
 OPENROUTER_MODEL    = os.environ.get("OPENROUTER_MODEL", "google/gemini-2.5-pro-exp-03-25:free")
 DEFAULT_PROVIDER    = os.environ.get("DEFAULT_PROVIDER", "gemini")
+YTDLP_BIN           = os.environ.get("YTDLP_BIN", "/Users/vipinnandal/Library/Python/3.9/bin/yt-dlp")
 
 # Gemini models: Flash-Lite = 1000 RPD free (bulk text), Flash = 250 RPD (vision)
-GEMINI_TEXT_MODEL   = "gemini-2.5-flash-lite-preview-06-17"
+GEMINI_TEXT_MODEL   = "gemini-2.5-flash"
 GEMINI_VISION_MODEL = "gemini-2.5-flash"
 
 # ── DB ────────────────────────────────────────────────────────────────────────
@@ -103,6 +106,9 @@ class TextExtractRequest(BaseModel):
     source: Optional[str] = "manual"
     source_url: Optional[str] = None
     provider: Optional[str] = None
+
+class InstagramAutoRequest(BaseModel):
+    session_cookie: str
 
 # ── MODEL DETECTION (fallback only when LLM returns 'unknown') ────────────────
 
@@ -349,6 +355,82 @@ def save_prompts(prompts: list, source: str, source_url: str = None, provider: s
     conn.close()
     return saved
 
+# ── MEDIA DOWNLOAD (yt-dlp) ───────────────────────────────────────────────────
+
+async def download_media(url: str, session_cookie: str = None) -> Optional[str]:
+    """Fetch media thumbnail via yt-dlp --dump-json + httpx download.
+    Returns temp file path or None. Raises Exception('auth_failed') on bad cookie.
+    Caller must clean up os.path.dirname(returned_path) on success."""
+    tmpdir = tempfile.mkdtemp(prefix="pv_media_")
+    proc = None
+    try:
+        cookie_file = None
+        if session_cookie:
+            cookie_file = os.path.join(tmpdir, "cookies.txt")
+            with open(cookie_file, "w") as f:
+                f.write("# Netscape HTTP Cookie File\n")
+                f.write(f".instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\t{session_cookie}\n")
+                f.write(f".www.instagram.com\tTRUE\t/\tTRUE\t0\tsessionid\t{session_cookie}\n")
+
+        cmd = [YTDLP_BIN, "--dump-json", "--no-playlist", "--quiet", "--no-warnings"]
+        if cookie_file:
+            cmd += ["--cookies", cookie_file]
+        cmd.append(url)
+
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
+
+        if proc.returncode != 0:
+            err = stderr.decode(errors="ignore").lower()
+            if any(x in err for x in ("login", "401", "403", "not logged in", "checkpoint", "cookies", "private", "sorry")):
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                raise Exception("auth_failed")
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return None
+
+        try:
+            meta = json.loads(stdout.decode(errors="ignore"))
+        except Exception:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return None
+
+        thumbnail_url = meta.get("thumbnail")
+        if not thumbnail_url:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            return None
+
+        img_path = os.path.join(tmpdir, "media.jpg")
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as c:
+            r = await c.get(thumbnail_url)
+            if r.status_code != 200:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                return None
+            with open(img_path, "wb") as f:
+                f.write(r.content)
+
+        return img_path  # caller owns tmpdir cleanup
+
+    except asyncio.TimeoutError:
+        if proc is not None:
+            try:
+                proc.kill()
+                await proc.wait()
+            except Exception:
+                pass
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return None
+    except Exception as e:
+        if "auth_failed" in str(e):
+            raise
+        if isinstance(e, FileNotFoundError):
+            print("download_media: yt-dlp not found in PATH")
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        return None
+
 # ── REDDIT SCRAPER ────────────────────────────────────────────────────────────
 
 async def scrape_reddit(url: str) -> list:
@@ -398,6 +480,66 @@ async def scrape_reddit(url: str) -> list:
 
     walk(data)
     return chunks
+
+async def fetch_post_detail(post_url: str) -> dict:
+    """Fetch individual Reddit post JSON for OP comments + image URL.
+    Returns {'op_comments': str, 'image_url': str|None}."""
+    # Convert post URL to JSON endpoint
+    clean = post_url.rstrip("/")
+    if not clean.endswith(".json"):
+        clean += ".json"
+    clean += "?limit=500"
+
+    headers = {"User-Agent": "PromptVault/1.0"}
+    try:
+        async with httpx.AsyncClient(timeout=20) as c:
+            r = await c.get(clean, headers=headers, follow_redirects=True)
+            r.raise_for_status()
+            data = r.json()
+    except Exception:
+        return {"op_comments": "", "image_url": None}
+
+    # data is [post_listing, comments_listing]
+    op_author = ""
+    image_url = None
+    op_comments = []
+
+    # Extract post author and image URL
+    try:
+        post = data[0]["data"]["children"][0]["data"]
+        op_author = post.get("author", "")
+        url_hint = post.get("url_overridden_by_dest", "") or post.get("url", "")
+        if url_hint and any(url_hint.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp", ".gif")):
+            image_url = url_hint
+        elif post.get("is_video") or post.get("is_gallery"):
+            image_url = f"https://reddit.com{post.get('permalink', '')}"
+        elif "preview" in post:
+            try:
+                image_url = post["preview"]["images"][0]["source"]["url"].replace("&amp;", "&")
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    # Collect OP's comments only (same author as post)
+    try:
+        def collect_op(children):
+            for child in children:
+                if not isinstance(child, dict):
+                    continue
+                d = child.get("data", {})
+                if child.get("kind") == "t1" and d.get("author") == op_author:
+                    body = d.get("body", "")
+                    if body and body not in ("[deleted]", "[removed]"):
+                        op_comments.append(body)
+                replies = d.get("replies", "")
+                if isinstance(replies, dict):
+                    collect_op(replies.get("data", {}).get("children", []))
+        collect_op(data[1]["data"]["children"])
+    except Exception:
+        pass
+
+    return {"op_comments": "\n\n".join(op_comments), "image_url": image_url}
 
 # ── ROUTES ────────────────────────────────────────────────────────────────────
 
@@ -518,20 +660,135 @@ async def _run_reddit_import(job_id: int, url: str, limit: int = None):
         conn.execute("UPDATE import_jobs SET total=? WHERE id=?", (len(chunks), job_id))
         conn.commit()
         saved_total = 0
+        error_log = []
         for i, chunk in enumerate(chunks):
+            if job_id in cancelled_jobs:
+                cancelled_jobs.discard(job_id)
+                conn.execute(
+                    "UPDATE import_jobs SET status='cancelled',finished_at=?,meta=? WHERE id=?",
+                    (datetime.now().isoformat(), json.dumps({"saved": saved_total, "cancelled": True}), job_id)
+                )
+                conn.commit()
+                return
             try:
-                prompts, provider = await extract_text(chunk["text"])
-                saved_total += save_prompts(prompts, "reddit", chunk.get("url", url), provider)
-                conn.execute("UPDATE import_jobs SET processed=? WHERE id=?", (i+1, job_id))
+                post_url = chunk.get("url", "")
+                extra_text = ""
+                image_path = None
+
+                # Only deep-fetch for Reddit post URLs (not comment chunks from thread scrapes)
+                if "reddit.com" in post_url and "/comments/" in post_url:
+                    detail = await fetch_post_detail(post_url)
+                    if detail["op_comments"]:
+                        extra_text = detail["op_comments"]
+                    if detail["image_url"]:
+                        try:
+                            image_path = await download_media(detail["image_url"])
+                        except Exception:
+                            pass
+
+                # Text extraction on post text + OP comments combined
+                combined_text = chunk["text"]
+                if extra_text:
+                    combined_text += f"\n\nOP Comments:\n{extra_text}"
+                prompts, provider = await extract_text(combined_text)
+                saved_total += save_prompts(prompts, "reddit", post_url, provider)
+
+                # Vision extraction on post image if downloaded
+                if image_path:
+                    try:
+                        with open(image_path, "rb") as f:
+                            b64 = base64.b64encode(f.read()).decode()
+                        vision_prompts, vision_provider = await extract_vision(b64, "image/jpeg")
+                        saved_total += save_prompts(vision_prompts, "reddit", post_url, vision_provider)
+                    except Exception as e:
+                        print(f"Reddit vision error chunk {i}: {e}")
+                    finally:
+                        shutil.rmtree(os.path.dirname(image_path), ignore_errors=True)
+
+                conn.execute("UPDATE import_jobs SET processed=? WHERE id=?", (i + 1, job_id))
                 conn.commit()
                 await asyncio.sleep(0.5)
             except Exception as e:
                 print(f"Reddit chunk {i} error: {e}")
+                error_log.append(f"URL {i}: {str(e)[:120]}")
                 conn.execute("UPDATE import_jobs SET errors=errors+1 WHERE id=?", (job_id,))
                 conn.commit()
         conn.execute(
             "UPDATE import_jobs SET status='done',finished_at=?,meta=? WHERE id=?",
-            (datetime.now().isoformat(), json.dumps({"url": url, "saved": saved_total}), job_id)
+            (datetime.now().isoformat(), json.dumps({"url": url, "saved": saved_total, "errors": error_log[-20:]}), job_id)
+        )
+        conn.commit()
+    except Exception as e:
+        conn.execute(
+            "UPDATE import_jobs SET status='error',finished_at=?,meta=? WHERE id=?",
+            (datetime.now().isoformat(), json.dumps({"error": str(e)}), job_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+async def _run_instagram_auto(job_id: int, session_cookie: str):
+    conn = get_db()
+    try:
+        # Collect all unique Instagram URLs from all instagram_urls jobs
+        rows = conn.execute(
+            "SELECT meta FROM import_jobs WHERE job_type='instagram_urls' ORDER BY started_at DESC"
+        ).fetchall()
+        all_urls = []
+        seen = set()
+        for row in rows:
+            meta = json.loads(row["meta"] or "{}")
+            for u in meta.get("urls", []):
+                if u not in seen:
+                    seen.add(u)
+                    all_urls.append(u)
+
+        conn.execute("UPDATE import_jobs SET total=? WHERE id=?", (len(all_urls), job_id))
+        conn.commit()
+        saved_total = 0
+        error_log = []
+
+        for i, url in enumerate(all_urls):
+            if job_id in cancelled_jobs:
+                cancelled_jobs.discard(job_id)
+                conn.execute(
+                    "UPDATE import_jobs SET status='cancelled',finished_at=?,meta=? WHERE id=?",
+                    (datetime.now().isoformat(), json.dumps({"saved": saved_total, "cancelled": True}), job_id)
+                )
+                conn.commit()
+                return
+            image_path = None
+            try:
+                image_path = await download_media(url, session_cookie=session_cookie)
+                if image_path:
+                    with open(image_path, "rb") as f:
+                        b64 = base64.b64encode(f.read()).decode()
+                    prompts, provider = await extract_vision(b64, "image/jpeg")
+                    saved_total += save_prompts(prompts, "instagram", url, provider)
+                else:
+                    conn.execute("UPDATE import_jobs SET errors=errors+1 WHERE id=?", (job_id,))
+                conn.execute("UPDATE import_jobs SET processed=? WHERE id=?", (i + 1, job_id))
+                conn.commit()
+                await asyncio.sleep(2)
+            except Exception as e:
+                if "auth_failed" in str(e):
+                    conn.execute(
+                        "UPDATE import_jobs SET status='error',finished_at=?,meta=? WHERE id=?",
+                        (datetime.now().isoformat(), json.dumps({"auth_failed": True, "saved": saved_total}), job_id)
+                    )
+                    conn.commit()
+                    return
+                print(f"Instagram auto error URL {i}: {e}")
+                error_log.append(f"URL {i}: {str(e)[:120]}")
+                conn.execute("UPDATE import_jobs SET errors=errors+1 WHERE id=?", (job_id,))
+                conn.commit()
+            finally:
+                if image_path:
+                    shutil.rmtree(os.path.dirname(image_path), ignore_errors=True)
+
+        conn.execute(
+            "UPDATE import_jobs SET status='done',finished_at=?,meta=? WHERE id=?",
+            (datetime.now().isoformat(), json.dumps({"saved": saved_total, "errors": error_log[-20:]}), job_id)
         )
         conn.commit()
     except Exception as e:
@@ -568,7 +825,7 @@ async def import_instagram_json(file: UploadFile = File(...)):
     conn = get_db()
     cur = conn.execute(
         "INSERT INTO import_jobs (job_type,status,total,started_at,meta) VALUES ('instagram_urls','pending',?,?,?)",
-        (len(unique_urls), datetime.now().isoformat(), json.dumps({"urls": unique_urls[:1000]}))
+        (len(unique_urls), datetime.now().isoformat(), json.dumps({"urls": unique_urls}))
     )
     job_id = cur.lastrowid
     conn.commit(); conn.close()
@@ -579,6 +836,50 @@ async def import_instagram_json(file: UploadFile = File(...)):
         "preview": unique_urls[:20],
         "message": f"Found {len(unique_urls)} saved Instagram URLs. Open each link, screenshot it, then use Image Extract to pull prompts."
     }
+
+@app.post("/api/import/instagram-auto")
+async def instagram_auto(req: InstagramAutoRequest, background_tasks: BackgroundTasks):
+    if not req.session_cookie.strip():
+        raise HTTPException(400, "session_cookie is required")
+    # Persist cookie to .env so it survives restarts
+    env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    lines = []
+    if os.path.exists(env_path):
+        with open(env_path) as f:
+            lines = f.readlines()
+    found = False
+    for idx, line in enumerate(lines):
+        if line.startswith("INSTAGRAM_SESSION_COOKIE="):
+            lines[idx] = f"INSTAGRAM_SESSION_COOKIE={req.session_cookie}\n"
+            found = True
+            break
+    if not found:
+        lines.append(f"INSTAGRAM_SESSION_COOKIE={req.session_cookie}\n")
+    with open(env_path, "w") as f:
+        f.writelines(lines)
+
+    conn = get_db()
+    cur = conn.execute(
+        "INSERT INTO import_jobs (job_type,status,started_at,meta) VALUES ('instagram_auto','running',?,?)",
+        (datetime.now().isoformat(), json.dumps({}))
+    )
+    job_id = cur.lastrowid
+    conn.commit()
+    conn.close()
+    background_tasks.add_task(_run_instagram_auto, job_id, req.session_cookie.strip())
+    return {"job_id": job_id, "status": "running"}
+
+@app.post("/api/import/jobs/{job_id}/stop")
+async def stop_job(job_id: int):
+    cancelled_jobs.add(job_id)
+    conn = get_db()
+    conn.execute(
+        "UPDATE import_jobs SET status='cancelled',finished_at=? WHERE id=? AND status='running'",
+        (datetime.now().isoformat(), job_id)
+    )
+    conn.commit()
+    conn.close()
+    return {"ok": True}
 
 @app.post("/api/import/image-extract")
 async def extract_from_image(

@@ -9,8 +9,8 @@
     },
     {
       "name": "Frontend (Vite)",
-      "runtimeExecutable": "npm",
-      "runtimeArgs": ["run", "dev", "--prefix", "frontend"],
+      "runtimeExecutable": "/usr/local/bin/node",
+      "runtimeArgs": ["frontend/node_modules/.bin/vite", "frontend", "--port", "5173"],
       "port": 5173
     }
   ]

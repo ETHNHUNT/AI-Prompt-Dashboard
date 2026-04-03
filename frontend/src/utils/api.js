@@ -25,5 +25,8 @@ export const extractFromText = (text, source, source_url) =>
 
 export const getJobs = () => api.get('/import/jobs')
 export const getJob = (id) => api.get(`/import/jobs/${id}`)
+export const startInstagramAuto = (session_cookie) =>
+  api.post('/import/instagram-auto', { session_cookie })
+export const stopJob = (id) => api.post(`/import/jobs/${id}/stop`)
 
 export default api

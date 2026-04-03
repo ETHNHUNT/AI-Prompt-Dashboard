@@ -1,6 +1,11 @@
 /** @type {import('tailwindcss').Config} */
 export default {
-  content: ['./index.html', './src/**/*.{js,jsx}'],
+  content: [
+    './index.html',
+    './src/**/*.{js,jsx}',
+    '/Users/vipinnandal/Desktop/Claude Code/AI Prompt Dashboard/frontend/index.html',
+    '/Users/vipinnandal/Desktop/Claude Code/AI Prompt Dashboard/frontend/src/**/*.{js,jsx}',
+  ],
   theme: {
     extend: {
       fontFamily: {
